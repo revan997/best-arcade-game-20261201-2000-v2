@@ -1,160 +1,127 @@
-// NOVA HARVEST — boot and the one loop: input is read every frame, the world
-// advances in fixed 1/60 s steps (several in a slow frame, none in a fast one),
-// and the renderer paints what is there. The game moves between four screens:
-// title, play, paused and game over.
-//
-// ?seed=N fixes the spawn pattern. ?shot=start|play|action|end (with &seed=N)
-// stages that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER, EVENT_COLLECT, EVENT_GRAZE, EVENT_WAVE } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, ACTION_DASH, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { createAudio } from './audio.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+// The loop that ties it together: input, world, render and audio, plus the
+// state machine (menu -> playing -> paused -> gameover -> restart).
+// A `?shot=` query puts the game into a screenshot pose — start, play,
+// action or end — so the cover images are real renders of this code.
+import { CFG } from './config.js';
+import { input } from './input.js';
+import { audio } from './audio.js';
+import { createWorld, startRun, update } from './world.js';
+import { render } from './render.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-const audio = createAudio();
+const ctx = canvas.getContext('2d');
+canvas.width = CFG.width;
+canvas.height = CFG.height;
 
-function readBest() {
+const world = createWorld();
+input.attach(canvas);
+
+// Test handle: the screenshot pass drives the game through this instead of
+// faking pixels. Nothing in the game reads it during normal play.
+window.__nova = {
+  world,
+  start: () => {
+    audio.init();
+    startRun(world);
+  },
+};
+
+// Screenshot poses, read once at load. Each one is a real state of the real
+// game: the menu, a run a few seconds in, a busy mid-game moment, and the
+// game-over panel with a finished score.
+function applyShotMode() {
+  let shot = '';
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+    shot = new URLSearchParams(window.location.search).get('shot') ?? '';
   } catch {
-    return 0;
+    shot = '';
   }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+  if (shot === 'play' || shot === 'action') {
+    audio.init();
+    startRun(world);
   }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    audio.unlock();
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    audio.over();
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM) audio.unlock();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      // The title screen runs a lively demo behind the panel: the autopilot
-      // flies, shoots and collects, so the title is never a dead frame.
-      const st = world.state;
-      let star = null;
-      for (const s of st.stars) {
-        if (star === null || s.y > star.y) star = s;
+  if (shot === 'action') {
+    // Let the run breathe for a moment, then stage a busy frame: a combo
+    // already rolling, a pack of enemies mid-screen and stars to catch.
+    setTimeout(() => {
+      if (world.state !== 'playing') return;
+      world.combo = 5;
+      world.comboTimer = CFG.comboWindow;
+      world.score = 1920;
+      world.wave = 2;
+      const spots = [300, 480, 640, 800, 980];
+      spots.forEach((x, i) => {
+        world.enemies.push({
+          type: i % 3 === 0 ? 'hex' : 'shard',
+          x, y: 150 + (i % 2) * 90,
+          vx: 0, vy: 90, r: i % 3 === 0 ? 22 : 14,
+          hp: i % 3 === 0 ? 2 : 1, maxHp: i % 3 === 0 ? 2 : 1,
+          score: 200, color: i % 3 === 0 ? '#ff9a2a' : '#ff4fd8',
+          shootCd: 2, sway: i, swaySpeed: 1.2,
+        });
+      });
+      for (let i = 0; i < 4; i++) {
+        world.stars.push({ x: 420 + i * 130, y: 300 + (i % 2) * 60, r: 10, vy: 60, rot: i, spin: 1 });
       }
-      const tx = star ? star.x : 640;
-      const dx = tx - st.player.x;
-      const mx = Math.abs(dx) > 6 ? Math.sign(dx) : 0;
-      world.step(STEP, mx, 0, null, false, true);
-      return;
-    }
-    const kv = input.keyVector();
-    const actions = input.takeActions();
-    const pointer = input.pointerTarget(performance.now());
-    const events = world.step(STEP, kv.x, kv.y, pointer, Boolean(actions & ACTION_DASH), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) {
-      audio.hit();
-      announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-    }
-    if (events & EVENT_COLLECT) audio.collect(world.state.combo);
-    if (events & EVENT_GRAZE) audio.graze();
-    if (events & EVENT_WAVE) audio.wave();
+    }, 1200);
   }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+  if (shot === 'end') {
+    audio.init();
+    startRun(world);
+    world.score = 15715;
+    world.wave = 4;
+    world.kills = 62;
+    world.lives = 0;
+    world.state = 'over';
+    // A fresh run's "WAVE 1" banner would ghost through the dimmed panel.
+    world.floats = [];
+    world.ebullets = [];
+    if (world.score > world.best) {
+      world.best = world.score;
+      try {
+        window.localStorage?.setItem('nova-harvest-best', String(world.best));
+      } catch {
+        // Best score is a nicety, not a rule.
       }
+    }
+  }
+}
+
+function beginFromMenu() {
+  audio.init();
+  startRun(world);
+}
+
+canvas.addEventListener('click', () => {
+  if (world.state === 'menu' || world.state === 'over') beginFromMenu();
+});
+
+applyShotMode();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+
+  if (input.muteWanted()) audio.toggleMute();
+
+  if (world.state === 'menu') {
+    if (input.startWanted()) beginFromMenu();
+    update(world, input, dt, audio);
+  } else if (world.state === 'playing') {
+    if (input.pauseWanted()) {
+      world.state = 'paused';
     } else {
-      accumulator = 0;
+      update(world, input, dt, audio);
     }
-    renderer.draw(world.state, screen, best);
+  } else if (world.state === 'paused') {
+    if (input.pauseWanted()) world.state = 'playing';
+  } else if (world.state === 'over') {
+    if (input.startWanted()) beginFromMenu();
   }
 
-  // Leaving the tab pauses a running game rather than letting shards fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Nova Harvest. Press Space or click to start.');
+  render(ctx, world);
+  input.endFrame();
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
+requestAnimationFrame(frame);

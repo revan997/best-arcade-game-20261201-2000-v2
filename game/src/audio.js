@@ -1,68 +1,84 @@
-// Tiny synthesized sound effects (WebAudio, no files). Created lazily on the
-// first user gesture, so autoplay rules never block the game; every call is
-// guarded so a missing AudioContext is silent, never an error.
-export function createAudio() {
-  let ctx = null;
-  let enabled = true;
+// All sound is synthesised with WebAudio — no audio files, no network.
+// The context is created on the first user gesture (start / click), which
+// is the only moment a browser allows audio to begin.
+export const audio = {
+  ctx: null,
+  muted: false,
 
-  function ensure() {
-    if (ctx) return ctx;
+  init() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') void this.ctx.resume();
+      return;
+    }
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
-      ctx = new AC();
+      if (!AC) return;
+      this.ctx = new AC();
     } catch {
-      ctx = null;
+      this.ctx = null;
     }
-    return ctx;
-  }
+  },
 
-  function tone(freq, dur, type, vol, slideTo) {
-    if (!enabled) return;
-    const ac = ensure();
-    if (!ac) return;
-    try {
-      if (ac.state === 'suspended') void ac.resume();
-      const osc = ac.createOscillator();
-      const gain = ac.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, ac.currentTime);
-      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
-      gain.gain.setValueAtTime(vol, ac.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
-      osc.connect(gain);
-      gain.connect(ac.destination);
-      osc.start();
-      osc.stop(ac.currentTime + dur);
-    } catch {
-      // Sound is garnish; never let it break the game.
-    }
-  }
+  toggleMute() {
+    this.muted = !this.muted;
+    return this.muted;
+  },
 
-  return {
-    unlock() {
-      ensure();
-    },
-    shoot() {
-      tone(880, 0.06, 'square', 0.03, 440);
-    },
-    collect(combo) {
-      tone(520 + Math.min(combo, 8) * 60, 0.09, 'sine', 0.06, 1040 + Math.min(combo, 8) * 60);
-    },
-    graze() {
-      tone(1320, 0.07, 'triangle', 0.05, 1760);
-    },
-    hit() {
-      tone(160, 0.25, 'sawtooth', 0.09, 60);
-    },
-    wave() {
-      tone(392, 0.12, 'triangle', 0.06, 784);
-    },
-    over() {
-      tone(392, 0.5, 'sawtooth', 0.07, 98);
-    },
-    setEnabled(v) {
-      enabled = v;
-    },
-  };
-}
+  // A short oscillator blip with a pitch slide and a fast decay.
+  blip(from, to, seconds, kind, gain) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const amp = this.ctx.createGain();
+    osc.type = kind;
+    osc.frequency.setValueAtTime(from, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(1, to), t + seconds);
+    amp.gain.setValueAtTime(gain, t);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+    osc.connect(amp).connect(this.ctx.destination);
+    osc.start(t);
+    osc.stop(t + seconds + 0.02);
+  },
+
+  // Filtered noise for explosions: a buffer of static through a low-pass.
+  noise(seconds, gain, cutoff) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * seconds));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = cutoff;
+    const amp = this.ctx.createGain();
+    amp.gain.setValueAtTime(gain, t);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+    src.connect(filter).connect(amp).connect(this.ctx.destination);
+    src.start(t);
+  },
+
+  shoot() {
+    this.blip(880, 320, 0.07, 'square', 0.045);
+  },
+  boom(big) {
+    this.noise(big ? 0.35 : 0.18, big ? 0.22 : 0.13, big ? 900 : 1600);
+    this.blip(160, 40, 0.22, 'sawtooth', 0.1);
+  },
+  star() {
+    this.blip(660, 1320, 0.12, 'sine', 0.09);
+  },
+  graze() {
+    this.blip(1400, 1900, 0.05, 'sine', 0.05);
+  },
+  dash() {
+    this.noise(0.12, 0.08, 3200);
+  },
+  over() {
+    this.blip(392, 392, 0.18, 'triangle', 0.12);
+    setTimeout(() => this.blip(311, 311, 0.18, 'triangle', 0.12), 170);
+    setTimeout(() => this.blip(233, 110, 0.5, 'triangle', 0.12), 340);
+  },
+};
